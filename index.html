@@ -703,6 +703,9 @@ window.ShotCore = ShotCore;
   }
   window.addEventListener("resize", layout);
   video.addEventListener("loadedmetadata", layout);
+  video.addEventListener("resize", layout);         // the camera changed its picture size
+  // the panel grows as readings come in, and in an upright window that moves the picture
+  if (window.ResizeObserver) new ResizeObserver(layout).observe(stage);
 
   function toVideo(e) {                       // a tap, in picture pixels
     const r = overlay.getBoundingClientRect(), fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
