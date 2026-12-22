@@ -496,7 +496,177 @@ const ShotCore = (() => {
     }
   }
 
-  return { RIM_DIAMETER, BALL_DIAMETER, polyfit, polyval, polyder, seeded, rimFromEnds, BlobFinder, ShotFinder };
+  /* ---- a flight, with no rim known ---------------------------------------
+     In the picture a ball in the air moves evenly sideways and along a
+     parabola downward, whatever the scale.  Its fall rate in pixels per
+     second squared is 9.81 m/s2, which gives the scale; the size of the
+     blobs must agree with that scale, and that rejects nearly all else.
+     Only flights that look like a shot are returned: up, over the top and
+     down again to end well above where they began.                         */
+  class FlightScout {
+    constructor(opts = {}) {
+      this.rand = opts.rand || Math.random;
+      this.minPpm = opts.minPpm ?? 60; this.maxPpm = opts.maxPpm ?? 400;       // picture pixels per metre
+      this.drag = 1.035;      // air drag makes the fitted fall rate read low: 0.965 ± 0.02 of the rim's own scale over 104 shots
+      this.frames = []; this.spentUntil = -Infinity; this.lastTry = -Infinity; this.why = "";
+    }
+    push(t, blobs) {
+      const fs = this.frames;
+      if (fs.length && (t <= fs[fs.length - 1].t || t - fs[fs.length - 1].t > 0.5)) { fs.length = 0; this.spentUntil = -Infinity; this.lastTry = -Infinity; }
+      const pts = [];
+      for (const b of blobs) {
+        const r = b.w / b.h;
+        if (r > 0.45 && r < 2.2) pts.push({ x: b.x, y: b.y, d: Math.sqrt(4 * b.area / Math.PI) });
+      }
+      fs.push({ t, pts });
+      while (fs[0].t < t - 3.2) fs.shift();
+      if (t - this.lastTry < 0.2) return null;
+      this.lastTry = t;
+      return this._detect(t);
+    }
+    _later(fs, i, dt) {                         // the first frame at least dt after frame i, if it is soon enough
+      const want = fs[i].t + dt;
+      for (let m = i + 1; m < fs.length; m++) if (fs[m].t >= want) return fs[m].t - want < 0.3 ? m : -1;
+      return -1;
+    }
+    _detect(now) {
+      const fs = this.frames.filter(f => f.t > this.spentUntil && f.pts.length), n = fs.length, G = 9.81, rand = this.rand;
+      if (n < 10) return null;
+      const pick = f => f.pts[Math.floor(rand() * f.pts.length)];
+      let best = null;
+      for (let it = 0; it < 300; it++) {
+        const i = Math.floor(rand() * (n - 2)), j = this._later(fs, i, 0.1 + 0.3 * rand());
+        const k = j < 0 ? -1 : this._later(fs, j, 0.1 + 0.3 * rand());
+        if (k < 0) continue;
+        const a = pick(fs[i]), b = pick(fs[j]), c = pick(fs[k]), t1 = fs[j].t - fs[i].t, t2 = fs[k].t - fs[i].t;
+        const q = ((c.y - a.y) / t2 - (b.y - a.y) / t1) / (t2 - t1), ppm = 2 * q / G;      // y = a.y + v t + q t²
+        if (!(ppm > this.minPpm && ppm < this.maxPpm)) continue;
+        const lo = 0.55 * BALL_DIAMETER * ppm, hi = 2 * BALL_DIAMETER * ppm;
+        if (a.d < lo || a.d > hi || b.d < lo || b.d > hi || c.d < lo || c.d > hi) continue;
+        const vx = (c.x - a.x) / t2, vy = (b.y - a.y) / t1 - q * t1;
+        if (Math.abs(vx) < ppm || Math.abs(a.x + vx * t1 - b.x) > 0.08 * ppm) continue;     // slower than 1 m/s sideways is no shot
+        const tol2 = (0.06 * ppm) ** 2, ti = fs[i].t;
+        let count = 0;
+        for (const f of fs) {
+          const dt = f.t - ti;
+          if (dt < -1.2 || dt > t2 + 1.2) continue;
+          const px = a.x + vx * dt, py = a.y + vy * dt + q * dt * dt;
+          for (const p of f.pts) if (p.d > lo && p.d < hi && (p.x - px) ** 2 + (p.y - py) ** 2 < tol2) { count++; break; }
+        }
+        if (!best || count > best.count) best = { count, t0: ti, lo: ti, hi: fs[k].t, x: [a.x, vx, 0], y: [a.y, vy, q], ppm };
+      }
+      if (!best || best.count < 8) return null;
+      // take the nearest blob of every frame, fit, and take again until nothing changes
+      let model = best, members = [], lo = best.lo, hi = best.hi;
+      for (let pass = 0; pass < 14; pass++) {
+        const dLo = 0.5 * BALL_DIAMETER * model.ppm, dHi = 2.1 * BALL_DIAMETER * model.ppm, tol = 0.045 * model.ppm;
+        let next = [];
+        for (const f of fs) {
+          const gap = f.t < lo ? lo - f.t : f.t > hi ? f.t - hi : 0;
+          if (gap > 0.45) continue;
+          const dt = f.t - model.t0, px = polyval(model.x, dt), py = polyval(model.y, dt);
+          let near = null, d2 = (tol * (1 + 8 * Math.max(gap - 0.04, 0))) ** 2;
+          for (const p of f.pts) {
+            const e = (p.x - px) ** 2 + (p.y - py) ** 2;
+            if (e < d2 && p.d > dLo && p.d < dHi) { d2 = e; near = p; }
+          }
+          if (near) next.push({ t: f.t, p: near });
+        }
+        // one unbroken stretch only
+        let from = 0, bestFrom = 0, bestLen = 0;
+        for (let m = 1; m <= next.length; m++) if (m === next.length || next[m].t - next[m - 1].t > 0.45) {
+          if (m - from > bestLen) { bestLen = m - from; bestFrom = from; }
+          from = m;
+        }
+        next = next.slice(bestFrom, bestFrom + bestLen);
+        if (next.length < 6) return null;
+        const same = next.length === members.length && next.every((m, q) => m.p === members[q].p);
+        members = next; lo = members[0].t; hi = members[members.length - 1].t;
+        if (same) break;
+        const tt = members.map(m => m.t - model.t0);
+        const x = polyfit(tt, members.map(m => m.p.x), members.length >= 10 ? 2 : 1), y = polyfit(tt, members.map(m => m.p.y), 2);
+        if (!x || !y) return null;
+        model = { t0: model.t0, x, y, ppm: 2 * y[2] / G };
+        if (!(model.ppm > this.minPpm && model.ppm < this.maxPpm)) return null;
+      }
+      if (members.length < 10 || hi - lo < 0.55) return null;
+      if (now - hi < 0.35) return null;                       // still in the air: look again shortly
+      this.spentUntil = hi;
+      const ppm = model.ppm, y = model.y, ts = lo - model.t0, te = hi - model.t0, top = -y[1] / (2 * y[2]);
+      const xs = polyval(model.x, ts), xe = polyval(model.x, te), ys = polyval(y, ts), ye = polyval(y, te), yTop = polyval(y, top);
+      let sum = 0;
+      for (const m of members) sum += (m.p.x - polyval(model.x, m.t - model.t0)) ** 2 + (m.p.y - polyval(y, m.t - model.t0)) ** 2;
+      const rms = Math.sqrt(sum / members.length) / ppm;
+      const no = why => { this.why = why; return null; };
+      if (rms > 0.03) return no("ragged path");
+      // a whole shot goes up, over the top and down to end well above where it began (a bounce ends where it began)
+      const whole = top > ts + 0.1 && top < te - 0.08 && ys - yTop > 0.3 * ppm && ye - yTop > 0.08 * ppm && ye < ys - 0.2 * ppm;
+      // one first seen near its top, as when the ball rose through a floodlight's glare: mostly a long way down
+      const from = Math.max(top, ts), late = top < ts + 0.35 * (te - ts) && te - from > 0.3 && ye - polyval(y, from) > 0.6 * ppm;
+      if (!whole && !late) {
+        if (top < ts + 0.1 || top > te - 0.08) return no("no rise and fall");
+        if (ys - yTop < 0.3 * ppm || ye - yTop < 0.08 * ppm) return no("too flat");
+        return no("ended no higher than it began");
+      }
+      if (Math.abs(xe - xs) < (whole ? 0.8 : 0.5) * ppm) return no("too short");
+      this.why = "";
+      return { t0: lo, t1: hi, whole, ppm: ppm * this.drag, start: [xs, ys], end: [xe, ye], side: xs > xe ? 1 : -1, n: members.length, rms,
+               points: members.map(m => [m.p.x, m.p.y]) };
+    }
+  }
+
+  /* ---- the rim itself, by its colour ---------------------------------------
+     Given a small piece of the picture around where a flight ended: the rim
+     is a long, thin, strongly orange (or red) streak.  Its tip on the
+     shooter's side is clean, while the far end runs into the bracket, so
+     only the tip is returned.  side is +1 when the shooter is to the right. */
+  function findRim(d, w, h, ppm, side) {
+    const n = w * h, raw = new Uint8Array(n), mask = new Uint8Array(n), label = new Int32Array(n), stack = new Int32Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const r = d[p], g = d[p + 1], b = d[p + 2];
+      if (r > 80 && b < 0.5 * r && g > 0.1 * r && g < 0.72 * r) raw[i] = 1;
+    }
+    const bridge = Math.max(2, Math.round(0.04 * ppm));           // the net's hooks and glare break the streak
+    for (let y = 0; y < h; y++) {
+      let last = -1e9;
+      for (let x = 0, i = y * w; x < w; x++, i++) if (raw[i]) {
+        if (x - last <= bridge + 1) for (let m = last + 1; m < x; m++) mask[y * w + m] = 1;
+        mask[i] = 1; last = x;
+      }
+    }
+    const wide = RIM_DIAMETER * ppm;
+    let best = null, id = 0;
+    for (let s0 = 0; s0 < n; s0++) {
+      if (!mask[s0] || label[s0]) continue;
+      id++;
+      let top = 0, count = 0, x0 = w, x1 = -1, y0 = h, y1 = -1;
+      stack[top++] = s0; label[s0] = id;
+      while (top) {
+        const i = stack[--top], x = i % w, y = (i - x) / w;
+        if (raw[i]) { count++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const j = yy * w + xx;
+          if (mask[j] && !label[j]) { label[j] = id; stack[top++] = j; }
+        }
+      }
+      const W = x1 - x0 + 1, H = y1 - y0 + 1;
+      if (W < 0.85 * wide || W > 2 * wide || H > Math.max(4, 0.3 * ppm) || H > 0.6 * W || count < 0.6 * W) continue;
+      if (x0 <= 0 || x1 >= w - 1) continue;                       // runs out of the piece: not seen whole
+      if (!best || count > best.count) best = { id, count, x0, x1, W, H };
+    }
+    if (!best) return null;
+    const tip = side > 0 ? best.x1 : best.x0, band = Math.max(3, Math.round(0.1 * wide));
+    let sum = 0, m = 0;
+    for (let y = 0; y < h; y++) for (let x = Math.max(0, tip - band + 1); x <= Math.min(w - 1, tip + band - 1); x++) {
+      const i = y * w + x;
+      if (raw[i] && label[i] === best.id) { sum += y; m++; }
+    }
+    return { x: side > 0 ? tip + 1 : tip, y: sum / m + 0.5, width: best.W, height: best.H, count: best.count };
+  }
+
+  return { RIM_DIAMETER, BALL_DIAMETER, polyfit, polyval, polyder, seeded, rimFromEnds, BlobFinder, ShotFinder, FlightScout, findRim };
 })();
 window.ShotCore = ShotCore;
 
@@ -512,7 +682,7 @@ window.ShotCore = ShotCore;
   const quiet = params.has("mute");
 
   const S = {
-    mode: "idle",            // idle, pick, left, right, confirm, run
+    mode: "idle",            // idle, find, left, right, confirm, run
     live: false, rim: null, ends: [], zoom: null,
     blobs: null, finder: null, scale: 1, bandH: 0,
     calls: [], lastShot: null, lastBlobs: [],
@@ -545,21 +715,21 @@ window.ShotCore = ShotCore;
   /* ---- marking the rim ---- */
   function setMode(m) {
     S.mode = m;
-    hint.textContent = { pick: "Tap the hoop.", left: "Tap the left end of the rim.", right: "Tap the right end of the rim." }[m] || "";
+    hint.textContent = { left: "Tap the left end of the rim.", right: "Tap the right end of the rim." }[m] || "";
     if (m === "confirm") {
       hint.textContent = "Is the line on the rim, end to end?";
       const yes = document.createElement("button"), no = document.createElement("button");
       yes.textContent = "Use it"; no.textContent = "Redo";
       yes.onclick = e => { e.stopPropagation(); useRim(); };
-      no.onclick = e => { e.stopPropagation(); S.ends = []; setMode("pick"); };
+      no.onclick = e => { e.stopPropagation(); startFind(); };
       hint.append(yes, no);
     }
-    draw();
+    draw(); status();
   }
   overlay.addEventListener("pointerdown", e => {
     if (!video.videoWidth) return;
     const [x, y] = toVideo(e);
-    if (S.mode === "pick") {
+    if (S.mode === "find") {                      // a tap on the hoop: mark the rim by hand instead
       const vw = video.videoWidth, vh = video.videoHeight, w = vw / 8, h = vh / 8;
       S.zoom = { x: Math.min(Math.max(x - w / 2, 0), vw - w), y: Math.min(Math.max(y - h / 2, 0), vh - h), w, h };
       S.ends = []; setMode("left");
@@ -589,7 +759,97 @@ window.ShotCore = ShotCore;
     hint.textContent = notes.join(" ");
     if (notes.length) setTimeout(() => { if (S.mode === "run") hint.textContent = ""; }, 8000);
   }
-  $("btnRim").onclick = () => { if (video.videoWidth) { S.zoom = null; S.ends = []; setMode("pick"); } };
+  $("btnRim").onclick = () => { if (video.videoWidth) startFind(); };
+
+  /* ---- finding the rim from the first shots ----
+     With no rim marked the page watches the whole picture for flights that
+     look like shots.  Each one says where the rim roughly is (where the
+     flight ended) and how large a metre is (how fast the ball fell); the
+     rim's orange streak is then looked for around that spot.  Two flights
+     that agree set the rim, and the shots watched so far are read at once.
+     A tap on the hoop at any time marks the rim by hand instead.          */
+  const patch = document.createElement("canvas"), pctx = patch.getContext("2d", { willReadFrequently: true });
+  const F = { scout: null, blobs: null, scale: 1, kept: [], cands: [], flights: 0, blind: 0, told: "" };
+  S.find = F; F.look = f => lookForRim(f);
+  function tell(text, spoken) {                     // each message once
+    if (F.told === text) return;
+    F.told = text; hint.textContent = text;
+    if (spoken) say(spoken);
+  }
+  function startFind() {
+    const vw = video.videoWidth, vh = video.videoHeight, k = vw / 1920;
+    S.zoom = null; S.ends = []; S.rim = null; S.lastBlobs = []; S.lastShot = null;
+    F.scale = Math.min(1, 640 / vw);
+    work.width = Math.round(vw * F.scale); work.height = Math.round(vh * F.scale);
+    const lo = 60 * k, hi = 400 * k, area = ppm => Math.PI / 4 * (ShotCore.BALL_DIAMETER * ppm * F.scale) ** 2;
+    F.blobs = new ShotCore.BlobFinder(work.width, work.height, Math.max(8, 0.35 * area(lo)), 4 * area(hi));
+    F.scout = new ShotCore.FlightScout({ minPpm: lo, maxPpm: hi, rand: params.has("seed") ? ShotCore.seeded(+params.get("seed")) : null });
+    F.kept = []; F.cands = []; F.flights = 0; F.blind = 0; F.told = "";
+    S.procMs = 0; S.sized = S.frames;
+    S.mode = "find";
+    hint.textContent = "Take two shots and the page finds the rim. Or tap the hoop to mark it yourself.";
+    draw(); status();
+  }
+  function findFrame(t) {
+    wctx.drawImage(video, 0, 0, work.width, work.height);
+    const found = F.blobs.process(wctx.getImageData(0, 0, work.width, work.height).data, t), k = 1 / F.scale;
+    const blobs = found.map(b => ({ x: b.x * k, y: b.y * k, area: b.area * k * k, w: b.w * k, h: b.h * k }));
+    if (F.kept.length && t <= F.kept[F.kept.length - 1].t) { F.kept = []; F.cands = []; }       // a recording was rewound
+    F.kept.push({ t, blobs });
+    while (F.kept[0].t < t - 240) F.kept.shift();
+    const flight = F.scout.push(t, blobs);
+    if (flight) F.cands.push({ flight, rim: undefined, quiet: 0 });
+    for (const c of F.cands) {
+      if (c.rim !== undefined) continue;
+      // look at the hoop once nothing moves near it: the ball is orange too
+      const f = c.flight, reach = 0.8 * f.ppm;
+      c.quiet = blobs.some(b => Math.abs(b.x - f.end[0]) < reach && Math.abs(b.y - f.end[1]) < reach) ? 0 : c.quiet + 1;
+      if ((c.quiet >= 6 && t > f.t1 + 0.5) || t > f.t1 + 6) {
+        c.rim = lookForRim(f);
+        if (c.rim) F.flights++; else if (f.whole) F.blind++;
+        if (settle()) return;
+      }
+    }
+    F.cands = F.cands.filter(c => c.rim !== null).slice(-5);
+  }
+  function lookForRim(f) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const x0 = Math.max(0, Math.floor(f.end[0] - 0.75 * f.ppm)), x1 = Math.min(vw, Math.ceil(f.end[0] + 0.75 * f.ppm));
+    const y0 = Math.max(0, Math.floor(f.end[1] - 0.6 * f.ppm)), y1 = Math.min(vh, Math.ceil(f.end[1] + 0.6 * f.ppm));
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 8 || h < 8) return null;
+    patch.width = w; patch.height = h;
+    pctx.drawImage(video, x0, y0, w, h, 0, 0, w, h);
+    const r = ShotCore.findRim(pctx.getImageData(0, 0, w, h).data, w, h, f.ppm, f.side);
+    return r ? { x: x0 + r.x, y: y0 + r.y, ppm: f.ppm, side: f.side, whole: f.whole, width: r.width, height: r.height } : null;
+  }
+  function settle() {                               // do two flights agree on the rim?
+    const good = F.cands.filter(c => c.rim);
+    for (let i = good.length - 1; i > 0; i--) for (let j = i - 1; j >= 0; j--) {
+      const a = good[i].rim, b = good[j].rim, ppm = (a.ppm + b.ppm) / 2;
+      // one of the two must be a shot seen whole: a bounce near a red line on the floor can look like the end of a shot
+      if ((a.whole || b.whole) && a.side === b.side && Math.abs(a.ppm - b.ppm) < 0.12 * ppm && Math.hypot(a.x - b.x, a.y - b.y) < 0.1 * ppm) {
+        adoptRim((a.x + b.x) / 2, (a.y + b.y) / 2, ppm, a.side);
+        return true;
+      }
+    }
+    if (good.some(c => c.rim.whole)) tell("One shot seen. One more and the rim is set.", "One more");
+    else if (F.blind >= 3) tell("The page could not find the rim by itself. Tap the hoop to mark it.", "Mark the rim by hand");
+    return false;
+  }
+  function adoptRim(x, y, ppm, side) {
+    const far = x - side * ShotCore.RIM_DIAMETER * ppm, kept = F.kept;
+    const ends = [Math.min(x, far), y, Math.max(x, far), y];
+    F.found = { ends, ppm, side, flights: F.cands.filter(c => c.rim).map(c => c.rim) };
+    F.kept = []; F.cands = [];
+    setRim(...ends);
+    try { localStorage.setItem("shotCallerRim", JSON.stringify([...ends, video.videoWidth, video.videoHeight])); } catch (err) {}
+    let last = null;                                // the shots that showed where the rim is: read them now
+    for (const f of kept) { const shot = S.finder.push(f.t, f.blobs); if (shot) { announce(shot, true); last = shot; } }
+    say(last ? "Rim found. " + Math.round(last.entry) : "Rim found");
+    hint.textContent = "Rim found from your shots. If the yellow line is not on the rim, press Mark rim.";
+    setTimeout(() => { if (S.mode === "run" && hint.textContent.startsWith("Rim found")) hint.textContent = ""; }, 12000);
+  }
 
   /* ---- drawing ---- */
   function draw() {
@@ -607,6 +867,12 @@ window.ShotCore = ShotCore;
     octx.lineWidth = 2 * px; octx.strokeStyle = "#ffd23f"; octx.fillStyle = "#ffd23f";
     for (const [x, y] of S.ends) { octx.beginPath(); octx.arc(X(x), Y(y), 4 * px, 0, 7); octx.fill(); }
     if (S.ends.length === 2) { octx.beginPath(); octx.moveTo(X(S.ends[0][0]), Y(S.ends[0][1])); octx.lineTo(X(S.ends[1][0]), Y(S.ends[1][1])); octx.stroke(); }
+    if (S.mode === "find") {                       // the flights seen so far, and where each one puts the rim's tip
+      octx.fillStyle = "#3d8ff0";
+      for (const c of F.cands) for (const [u, v] of c.flight.points) { octx.beginPath(); octx.arc(X(u), Y(v), 2.5 * px, 0, 7); octx.fill(); }
+      octx.fillStyle = "#ffd23f";
+      for (const c of F.cands) if (c.rim) { octx.beginPath(); octx.arc(X(c.rim.x), Y(c.rim.y), 4 * px, 0, 7); octx.fill(); }
+    }
     if (S.mode !== "run" || !S.rim) return;
     octx.strokeStyle = "rgba(255,255,255,.85)"; octx.lineWidth = 1.5 * px;
     for (const b of S.lastBlobs) { octx.beginPath(); octx.arc(X(b.x), Y(b.y), Math.max(3 * px, Math.sqrt(b.area / Math.PI) * k), 0, 7); octx.stroke(); }
@@ -641,14 +907,14 @@ window.ShotCore = ShotCore;
   /* ---- one shot found ---- */
   const clockText = (sec, tenths) => { sec = Math.max(0, sec || 0);
     return Math.floor(sec / 60) + ":" + (tenths ? (sec % 60).toFixed(1).padStart(4, "0") : String(Math.floor(sec % 60)).padStart(2, "0")); };
-  function announce(shot) {
+  function announce(shot, silent) {
     shot.clock = new Date();
     if (!S.live) {                                  // a shot watched again replaces its earlier reading
       const k = S.calls.findIndex(c => Math.abs(c.tRim - shot.tRim) < 0.3);
       if (k >= 0) S.calls.splice(k, 1);
     }
     S.calls.push(shot); S.lastShot = shot;
-    say(String(Math.round(shot.entry)));
+    if (!silent) say(String(Math.round(shot.entry)));
     showCalls();
   }
   function showCalls() {
@@ -825,19 +1091,22 @@ window.ShotCore = ShotCore;
 
   /* ---- every frame ---- */
   function onFrame(now, meta) {
-    if (S.mode === "run" && S.blobs) {
+    if ((S.mode === "run" && S.blobs) || S.mode === "find") {
       let t;
       if (S.live && meta && meta.captureTime !== undefined && S.clock !== "media") { S.clock = "capture"; t = meta.captureTime / 1000; }
       else if (meta && meta.mediaTime !== undefined) { S.clock = "media"; t = meta.mediaTime; }
       else { S.clock = "page"; t = S.live ? now / 1000 : video.currentTime; }
       if (t !== S.lastT) {
         const started = performance.now();
-        wctx.drawImage(video, 0, 0, video.videoWidth, S.bandH, 0, 0, work.width, work.height);
-        const found = S.blobs.process(wctx.getImageData(0, 0, work.width, work.height).data, t), k = 1 / S.scale;
-        const blobs = found.map(b => ({ x: b.x * k, y: b.y * k, area: b.area * k * k, w: b.w * k, h: b.h * k }));
-        const shot = S.finder.push(t, blobs);
-        S.lastBlobs = blobs.filter(b => S.finder.ballLike(b));
-        if (shot) announce(shot);
+        if (S.mode === "find") findFrame(t);
+        else {
+          wctx.drawImage(video, 0, 0, video.videoWidth, S.bandH, 0, 0, work.width, work.height);
+          const found = S.blobs.process(wctx.getImageData(0, 0, work.width, work.height).data, t), k = 1 / S.scale;
+          const blobs = found.map(b => ({ x: b.x * k, y: b.y * k, area: b.area * k * k, w: b.w * k, h: b.h * k }));
+          const shot = S.finder.push(t, blobs);
+          S.lastBlobs = blobs.filter(b => S.finder.ballLike(b));
+          if (shot) announce(shot);
+        }
         S.procMs += 0.05 * (performance.now() - started - S.procMs);
         if (S.lastT !== null && t > S.lastT && t - S.lastT < 0.5) {
           const dt = t - S.lastT;
@@ -846,12 +1115,12 @@ window.ShotCore = ShotCore;
         }
         S.lastT = t; S.frames++;
         // too slow to keep up with 30 frames a second: look at a smaller picture
-        if (!params.has("width") && S.workWidth > 640 && S.frames - S.sized === 90 && S.procMs > 24) {
+        if (S.mode === "run" && !params.has("width") && S.workWidth > 640 && S.frames - S.sized === 90 && S.procMs > 24) {
           S.workWidth = 640; setRim(S.ends[0][0], S.ends[0][1], S.ends[1][0], S.ends[1][1]);
         }
       }
     }
-    nextPartIfDue(!S.finder || S.lastT === null || S.lastT - S.finder.airT > 1.5);
+    nextPartIfDue(S.mode !== "run" || !S.finder || S.lastT === null || S.lastT - S.finder.airT > 1.5);
     draw();
     if (S.frames % 15 === 0) status();
     schedule();
@@ -867,6 +1136,10 @@ window.ShotCore = ShotCore;
       if (S.blobs && S.blobs.count <= 20) lines.push("learning the background…");
       if (S.finder && S.finder.why) lines.push("last flight not called: " + S.finder.why);
       if (S.fps < 20 && S.frames - S.sized > 60 && (S.live || !video.paused)) lines.push(S.live ? "few frames are getting through: shots may be missed" : "few frames are getting through: try a slower speed");
+    }
+    if (S.mode === "find") {
+      lines.push(`${S.fps.toFixed(0)} frames/s · ${S.procMs.toFixed(0)} ms each · looking for the rim`);
+      lines.push(`${F.flights} shot${F.flights === 1 ? "" : "s"} seen at a hoop` + (F.blind ? ` · ${F.blind} with no hoop found` : ""));
     }
     if (R.on) {
       const sec = (performance.now() - R.begun) / 1000;
@@ -908,7 +1181,7 @@ window.ShotCore = ShotCore;
       const cx = (saved[0] + saved[2]) / 2, cy = (saved[1] + saved[3]) / 2, w = video.videoWidth / 8, h = video.videoHeight / 8;
       S.zoom = { x: Math.min(Math.max(cx - w / 2, 0), video.videoWidth - w), y: Math.min(Math.max(cy - h / 2, 0), video.videoHeight - h), w, h };
       setMode("confirm");
-    } else setMode("pick");
+    } else startFind();
   }
 
   $("btnCamera").onclick = async () => {
