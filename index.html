@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Shot arc caller</title>
+<meta name="robots" content="noindex, nofollow">
+<style>
+  :root {
+    --bg: #0e1013; --panel: #171a1f; --line: #2a2f37; --ink: #f1f3f5; --muted: #9aa3ad;
+    --accent: #3d8ff0; --make: #257de0; --warn: #f47230;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
+  body { display: flex; }
+  #stage { position: relative; flex: 1 1 auto; min-width: 0; background: #000; overflow: hidden; touch-action: none; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #overlay { position: absolute; }
+  #hint { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); max-width: 92%;
+    padding: 8px 14px; border-radius: 8px; background: rgba(14,16,19,.82); font-size: 16px; text-align: center; }
+  #hint:empty { display: none; }
+  #hint button { margin: 0 0 0 10px; }
+  #start { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; padding: 24px; background: var(--bg); text-align: center; }
+  #start h1 { margin: 0; font-size: 26px; font-weight: 650; }
+  #start p { margin: 0; max-width: 34em; color: var(--muted); }
+  #start .error { color: var(--warn); }
+  button, .filebtn { font: inherit; color: var(--ink); background: #232830; border: 1px solid var(--line);
+    border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 14px 26px; font-size: 18px; }
+  button[aria-pressed="false"] { color: var(--muted); }
+  #panel { flex: 0 0 230px; display: flex; flex-direction: column; gap: 10px; padding: 12px;
+    background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; }
+  #big { display: flex; flex-direction: column; align-items: center; }
+  #angle { font-size: 76px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  #big .unit { color: var(--muted); font-size: 13px; }
+  #detail, #summary, #status { color: var(--muted); font-size: 13px; text-align: center; min-height: 1.4em; }
+  #status { text-align: left; font-size: 12px; white-space: pre-line; margin-top: auto; }
+  #history { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    font-variant-numeric: tabular-nums; }
+  #history li { text-align: center; padding: 4px 0; border-radius: 6px; background: #20252c; }
+  #history li:first-child { background: var(--accent); color: #fff; }
+  #controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  #controls button { padding: 9px 6px; font-size: 14px; }
+  @media (max-height: 440px) {
+    #panel { gap: 6px; padding: 8px 10px; }
+    #angle { font-size: 58px; }
+    #controls button { padding: 7px 6px; }
+  }
+  @media (orientation: portrait) {
+    body { flex-direction: column; }
+    #panel { flex: 0 0 auto; border-left: 0; border-top: 1px solid var(--line); }
+    #angle { font-size: 56px; }
+  }
+</style>
+</head>
+<body>
+<main id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="hint" role="status"></div>
+  <div id="start">
+    <h1>Shot arc caller</h1>
+    <p>Stand the phone side-on to your shot, level, with the hoop and the top of the arc in the picture.
+       It says the entry angle after every shot.</p>
+    <button id="btnCamera" class="primary">Start camera</button>
+    <label class="filebtn">Open a recording<input id="file" type="file" accept="video/*" hidden></label>
+    <p id="startError" class="error"></p>
+  </div>
+</main>
+<aside id="panel">
+  <div id="big"><span id="angle">–</span><span class="unit">entry angle, degrees</span></div>
+  <div id="detail"></div>
+  <ol id="history"></ol>
+  <div id="summary"></div>
+  <div id="controls">
+    <button id="btnRim">Mark rim</button>
+    <button id="btnVoice" aria-pressed="true">Voice on</button>
+    <button id="btnSave">Save list</button>
+    <button id="btnShutter" aria-pressed="false" hidden>Fast shutter</button>
+  </div>
+  <div id="status"></div>
+</aside>
+
+<script>
+"use strict";
+/* ======================================================================
+   Core: no page access in this part, so it can be tested on its own.
+   Lengths are metres in the picture plane: x sideways from the rim centre,
+   z above the rim.  The scale comes from the rim's width in the picture.
+   ====================================================================== */
+const ShotCore = (() => {
+  const RIM_DIAMETER = 0.4572, BALL_DIAMETER = 0.24;
+
+  function polyfit(x, y, deg) {            // least squares; coefficients of x^0, x^1, ...
+    const m = deg + 1, S = new Float64Array(2 * deg + 1), T = new Float64Array(m);
+    for (let i = 0; i < x.length; i++) {
+      let p = 1;
+      for (let k = 0; k <= 2 * deg; k++) { S[k] += p; if (k < m) T[k] += p * y[i]; p *= x[i]; }
+    }
+    const A = [];
+    for (let i = 0; i < m; i++) { const r = new Float64Array(m + 1); for (let j = 0; j < m; j++) r[j] = S[i + j]; r[m] = T[i]; A.push(r); }
+    for (let c = 0; c < m; c++) {
+      let p = c;
+      for (let r = c + 1; r < m; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+      if (Math.abs(A[p][c]) < 1e-12) return null;
+      const tmp = A[c]; A[c] = A[p]; A[p] = tmp;
+      for (let r = c + 1; r < m; r++) { const f = A[r][c] / A[c][c]; for (let k = c; k <= m; k++) A[r][k] -= f * A[c][k]; }
+    }
+    const out = new Float64Array(m);
+    for (let i = m - 1; i >= 0; i--) { let s = A[i][m]; for (let j = i + 1; j < m; j++) s -= A[i][j] * out[j]; out[i] = s / A[i][i]; }
+    return out;
+  }
+  function polyval(c, x) { let s = 0; for (let i = c.length - 1; i >= 0; i--) s = s * x + c[i]; return s; }
+  function polyder(c) { const d = new Float64Array(Math.max(1, c.length - 1)); for (let i = 1; i < c.length; i++) d[i - 1] = i * c[i]; return d; }
+  function seeded(a) {                     // repeatable random numbers, for tests
+    return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  function rimFromEnds(x1, y1, x2, y2) {
+    return { x: (x1 + x2) / 2, y: (y1 + y2) / 2, ppm: Math.hypot(x2 - x1, y2 - y1) / RIM_DIAMETER };
+  }
+
+  /* ---- moving blobs in one frame --------------------------------------
+     Every pixel keeps a running mean and variance of its brightness and of
+     its red-minus-blue; a pixel far from its own history is "moving".     */
+  class BlobFinder {
+    constructor(w, h, minArea, maxArea) {
+      this.w = w; this.h = h; this.n = w * h; this.minArea = minArea; this.maxArea = maxArea;
+      this.mY = new Float32Array(this.n); this.vY = new Float32Array(this.n).fill(25);
+      this.mC = new Float32Array(this.n); this.vC = new Float32Array(this.n).fill(25);
+      this.mask = new Uint8Array(this.n); this.tmp = new Uint8Array(this.n);
+      this.stack = new Int32Array(this.n);
+      this.count = 0; this.lastT = null; this.moving = 0; this.settle = 0; this.shifts = 0;
+      this.floor = 50;      // least change that counts, squared grey levels
+      this.sigma2 = 22;     // and how far outside the pixel's own noise it must be
+    }
+    process(d, t) {
+      const { w, h, n, mY, vY, mC, vC, mask, tmp, stack } = this;
+      let dt = this.lastT === null ? 1 / 30 : t - this.lastT;
+      this.lastT = t;
+      if (!(dt > 0) || dt > 0.5) dt = 1 / 30;
+      this.count++;
+      // warm: no verdicts yet, either at the start or for a few frames after the whole picture shifted
+      const warm = this.count <= 20 || this.settle > 0;
+      const a = this.count <= 20 ? 1 / this.count : this.settle > 0 ? 0.5 : Math.min(0.2, dt / 3), aSlow = a / 8;
+      const av = this.settle > 0 ? 0 : a;        // each pixel's noise level is kept through such a shift
+      if (this.settle > 0) this.settle--;
+      let fg = 0, y0 = h, y1 = -1;
+      for (let i = 0, j = 0; i < n; i++, j += 4) {
+        const r = d[j], b = d[j + 2];
+        const dy = ((r * 77 + d[j + 1] * 150 + b * 29) >> 8) - mY[i], dc = r - b - mC[i];
+        const dy2 = dy * dy, dc2 = dc * dc;
+        if (!warm && dy2 + dc2 > this.floor && dy2 / vY[i] + dc2 / vC[i] > this.sigma2) {
+          mask[i] = 1; fg++;
+          mY[i] += aSlow * dy; mC[i] += aSlow * dc;
+        } else {
+          mask[i] = 0;
+          mY[i] += a * dy; mC[i] += a * dc;
+          const v1 = vY[i] + av * (dy2 - vY[i]), v2 = vC[i] + av * (dc2 - vC[i]);
+          vY[i] = v1 < 4 ? 4 : v1; vC[i] = v2 < 4 ? 4 : v2;
+        }
+      }
+      this.moving = fg / n;
+      if (warm || fg === 0) return [];
+      if (fg > 0.05 * n) {
+        // the whole picture changed at once (exposure step, a bump): take the new picture as it is.
+        // Costs three frames, not a fresh start, so a ball in the air is not lost.
+        for (let i = 0, j = 0; i < n; i++, j += 4) {
+          const r = d[j], b = d[j + 2];
+          mY[i] = (r * 77 + d[j + 1] * 150 + b * 29) >> 8; mC[i] = r - b;
+        }
+        this.settle = 2; this.shifts++;
+        return [];
+      }
+      for (let y = 1; y < h - 1; y++) {                       // rows that hold anything
+        const row = y * w; let any = false;
+        for (let x = 1; x < w - 1; x++) if (mask[row + x]) { any = true; break; }
+        if (any) { if (y < y0) y0 = y; y1 = y; }
+      }
+      if (y1 < 0) return [];
+      const ya = Math.max(1, y0 - 1), yb = Math.min(h - 2, y1 + 1);
+      for (let y = ya; y <= yb; y++) {                        // erode 3x3 ...
+        for (let x = 1, i = y * w + 1; x < w - 1; x++, i++) {
+          tmp[i] = mask[i] & mask[i - 1] & mask[i + 1] & mask[i - w] & mask[i + w]
+                 & mask[i - w - 1] & mask[i - w + 1] & mask[i + w - 1] & mask[i + w + 1];
+        }
+      }
+      tmp.fill(0, (ya - 1) * w, ya * w); tmp.fill(0, (yb + 1) * w, (yb + 2) * w);
+      for (let y = ya; y <= yb; y++) {                        // ... then dilate 3x3
+        tmp[y * w] = 0; tmp[y * w + w - 1] = 0;
+        for (let x = 1, i = y * w + 1; x < w - 1; x++, i++) {
+          mask[i] = tmp[i] | tmp[i - 1] | tmp[i + 1] | tmp[i - w] | tmp[i + w]
+                  | tmp[i - w - 1] | tmp[i - w + 1] | tmp[i + w - 1] | tmp[i + w + 1];
+        }
+        mask[y * w] = 0; mask[y * w + w - 1] = 0;
+      }
+      mask.fill(0, (ya - 1) * w, ya * w); mask.fill(0, (yb + 1) * w, (yb + 2) * w);
+      const blobs = [];
+      for (let y = ya; y <= yb; y++) {
+        for (let x = 1, i = y * w + 1; x < w - 1; x++, i++) {
+          if (mask[i] !== 1) continue;
+          let sp = 0, area = 0, sx = 0, sy = 0, minx = x, maxx = x, miny = y, maxy = y;
+          stack[sp++] = i; mask[i] = 2;
+          while (sp) {
+            const p = stack[--sp], px = p % w, py = (p - px) / w;
+            area++; sx += px; sy += py;
+            if (px < minx) minx = px; if (px > maxx) maxx = px; if (py < miny) miny = py; if (py > maxy) maxy = py;
+            for (let q = p - w - 1; q <= p + w + 1; q += w) {
+              if (mask[q] === 1) { mask[q] = 2; stack[sp++] = q; }
+              if (mask[q + 1] === 1) { mask[q + 1] = 2; stack[sp++] = q + 1; }
+              if (mask[q + 2] === 1) { mask[q + 2] = 2; stack[sp++] = q + 2; }
+            }
+          }
+          if (area >= this.minArea && area <= this.maxArea) {
+            blobs.push({ x: sx / area + 0.5, y: sy / area + 0.5, area, w: maxx - minx + 1, h: maxy - miny + 1 });
+          }
+        }
+      }
+      return blobs;
+    }
+  }
+
+  /* ---- shots from a stream of blobs ------------------------------------
+     Run again on the last few seconds every time a frame arrives: a first
+     rough flight from ball-sized blobs above the rim, then every blob near
+     it, fitted and searched again until nothing changes.  Fitting the whole
+     flight at once lets it survive frames in which the ball was not found.
+     A flight is called the moment it comes back down to rim height.        */
+  class ShotFinder {
+    constructor(rim, opts = {}) {
+      this.rim = rim;
+      this.tol = opts.tol ?? 0.036;            // how far a blob may be from the flight, m
+      this.seedTol = opts.seedTol ?? 0.048;
+      this.maxGap = 0.45; this.minPoints = 10; this.minTime = 0.3;
+      this.rand = opts.rand || Math.random;
+      const d = BALL_DIAMETER * rim.ppm;
+      this.ballArea = Math.PI / 4 * d * d;
+      this.frames = []; this.spentUntil = -Infinity; this.why = "";
+    }
+    ballLike(b) {
+      const r = b.w / b.h;
+      return b.area > 0.35 * this.ballArea && b.area < 4 * this.ballArea && r > 0.45 && r < 2.2;
+    }
+    push(t, blobs) {
+      const fs = this.frames, rim = this.rim;
+      if (fs.length && (t <= fs[fs.length - 1].t || t - fs[fs.length - 1].t > 0.5)) fs.length = 0;
+      const pts = [];
+      for (const b of blobs) {
+        // a flight starts from full-sized blobs only; once found it may also pick up a
+        // smaller one, which is what is left of the ball in front of a floodlight
+        const strong = this.ballLike(b), r = b.w / b.h;
+        if (strong || (b.area > 0.15 * this.ballArea && b.area < 4 * this.ballArea && r > 0.3 && r < 3)) {
+          pts.push({ x: (b.x - rim.x) / rim.ppm, z: (rim.y - b.y) / rim.ppm, u: b.x, v: b.y, strong, used: false });
+        }
+      }
+      fs.push({ t, pts });
+      while (fs[0].t < t - 3.5) fs.shift();
+      return this._detect();
+    }
+    _fit(flight) {                              // x and z against time; stiffer while the flight is short
+      const n = flight.length, tt = new Float64Array(n), xx = new Float64Array(n), zz = new Float64Array(n);
+      let t0 = 0;
+      for (let i = 0; i < n; i++) t0 += flight[i].t / n;
+      for (let i = 0; i < n; i++) { tt[i] = flight[i].t - t0; xx[i] = flight[i].p.x; zz[i] = flight[i].p.z; }
+      const long = n >= 14 && flight[n - 1].t - flight[0].t >= 0.5;
+      const cx = polyfit(tt, xx, n >= 6 ? 2 : 1), cz = polyfit(tt, zz, long ? 3 : 2);
+      return cx && cz ? { t0, cx, cz } : null;
+    }
+    _touching(p) {                              // could the ball be on the rim, the backboard or in the net here?
+      const side = p.side, x = side * p.x, reach = BALL_DIAMETER / 2 + 0.04, r = RIM_DIAMETER / 2;
+      return Math.hypot(x - r, p.z) < reach || Math.hypot(x + r, p.z) < reach || x < -r - 0.15 + reach || (p.z < -0.05 && Math.abs(x) < r + reach);
+    }
+    _detect() {
+      const fs = this.frames, nF = fs.length;
+      if (nF < 8) return null;
+      const now = fs[nF - 1].t;
+      let pool = [];
+      for (let f = 0; f < nF; f++) {
+        if (fs[f].t <= this.spentUntil) continue;
+        for (const p of fs[f].pts) { p.used = false; if (p.strong && p.z > -0.25 && fs[f].t > now - 2.2) pool.push({ f, p }); }
+      }
+      if (pool.length < 6 || now - fs[pool[pool.length - 1].f].t > 0.6) return null;   // nothing in the air lately
+      for (let round = 0; round < 3 && pool.length >= 6; round++) {
+        const flight = this._flight(pool);
+        if (!flight) break;
+        pool = pool.filter(s => !s.p.used);
+        if (flight.length >= this.minPoints && flight[flight.length - 1].t - flight[0].t >= this.minTime) {
+          const shot = this._describe(flight, now);
+          if (shot) { this.spentUntil = Math.max(flight.end, shot.tRim); this.why = ""; return shot; }
+        }
+      }
+      return null;
+    }
+    _flight(pool) {
+      const fs = this.frames, nF = fs.length, n = pool.length;
+      // a first rough flight from four ball-sized blobs above the rim: x straight, z a parabola in time
+      let best = null, bestScore = 0;
+      const tp = new Float64Array(4), xp = new Float64Array(4), zp = new Float64Array(4);
+      for (let trial = 0; trial < 200; trial++) {
+        const pick = [];
+        while (pick.length < 4) { const k = Math.floor(this.rand() * n); if (!pick.includes(k)) pick.push(k); }
+        let lo = Infinity, hi = -Infinity, t0 = 0;
+        for (let i = 0; i < 4; i++) { tp[i] = fs[pool[pick[i]].f].t; lo = Math.min(lo, tp[i]); hi = Math.max(hi, tp[i]); t0 += tp[i] / 4; }
+        if (hi - lo < 0.08 || hi - lo > 1.6) continue;
+        for (let i = 0; i < 4; i++) { tp[i] -= t0; xp[i] = pool[pick[i]].p.x; zp[i] = pool[pick[i]].p.z; }
+        const cx = polyfit(tp, xp, 1), cz = polyfit(tp, zp, 2);
+        if (!cx || !cz) continue;
+        const fall = -2 * cz[2];                 // should be gravity, m/s^2 (the scale is only roughly known)
+        if (!(fall > 2.4 && fall < 24)) continue;
+        let score = 0, lastF = -1;
+        for (let i = 0; i < n; i++) {
+          if (pool[i].f === lastF) continue;
+          const dt = fs[pool[i].f].t - t0;
+          if (Math.hypot(polyval(cx, dt) - pool[i].p.x, polyval(cz, dt) - pool[i].p.z) < this.seedTol + 0.25 * dt * dt) { score++; lastF = pool[i].f; }
+        }
+        if (score > bestScore) { best = { t0, cx, cz }; bestScore = score; }
+      }
+      if (!best || bestScore < 6) return null;
+      // every blob near that flight, then fit again and look again until nothing changes
+      let model = best, flight = [], key = "";
+      for (let pass = 0; pass < 12; pass++) {
+        const got = [];
+        if (pass === 0) {
+          for (let f = 0; f < nF; f++) {
+            const dt = fs[f].t - model.t0;
+            if (fs[f].t <= this.spentUntil || Math.abs(dt) > 1.5) continue;
+            const p = this._nearest(f, model, this.seedTol + 0.25 * dt * dt);
+            if (p) got.push({ f, t: fs[f].t, p });
+          }
+        } else {
+          const fa = flight[0].f, fb = flight[flight.length - 1].f;
+          for (let f = fa; f <= fb; f++) { const p = this._nearest(f, model, this.tol); if (p) got.push({ f, t: fs[f].t, p }); }
+          for (const step of [1, -1]) {             // and outward from both ends, as far as blobs keep turning up
+            let f = step === 1 ? fb : fa, last = fs[f].t;
+            while (f + step >= 0 && f + step < nF) {
+              f += step;
+              if (fs[f].t <= this.spentUntil) break;
+              const gap = Math.abs(fs[f].t - last);
+              if (gap > this.maxGap) break;
+              const p = this._nearest(f, model, this.tol * (1 + 8 * Math.max(gap - 0.04, 0)));
+              if (p) { got.push({ f, t: fs[f].t, p }); last = fs[f].t; }
+            }
+          }
+          got.sort((a, b) => a.f - b.f);
+        }
+        // keep the unbroken stretch around the middle of the flight
+        let mid = 0;
+        for (let i = 1; i < got.length; i++) if (Math.abs(got[i].t - model.t0) < Math.abs(got[mid].t - model.t0)) mid = i;
+        let a = mid, b = mid;
+        while (a > 0 && got[a].t - got[a - 1].t <= this.maxGap) a--;
+        while (b < got.length - 1 && got[b + 1].t - got[b].t <= this.maxGap) b++;
+        const next = got.slice(a, b + 1);
+        if (next.length < 5) break;
+        const k = next.map(m => m.f + ":" + m.p.u.toFixed(0)).join(",");
+        flight = next;
+        if (k === key) break;
+        key = k;
+        model = this._fit(flight) || model;
+      }
+      if (flight.length < 5) return null;
+      const side = flight[0].p.x >= 0 ? 1 : -1;
+      const end = flight[flight.length - 1].t;
+      for (const m of flight) { m.p.used = true; m.p.side = side; }
+      // from the first moment the ball can touch the rim or the backboard it is no longer flying freely
+      const touch = flight.findIndex(m => this._touching(m.p));
+      if (touch >= 0) flight = flight.slice(0, touch);
+      // one or two blobs standing apart before the rest are the ball still in the hands
+      if (flight.length > 6) {
+        const dts = []; for (let i = 1; i < flight.length; i++) dts.push(flight[i].t - flight[i - 1].t);
+        const usual = dts.slice().sort((x, y) => x - y)[dts.length >> 1], apart = Math.max(0.05, 2.5 * usual);
+        for (let i = Math.min(3, dts.length) - 1; i >= 0; i--) if (dts[i] > apart) { flight = flight.slice(i + 1); break; }
+      }
+      model = this._fit(flight);
+      if (model) flight = flight.filter(m => Math.hypot(m.p.x - polyval(model.cx, m.t - model.t0), m.p.z - polyval(model.cz, m.t - model.t0)) < this.tol);
+      flight.end = end;
+      return flight;
+    }
+    _nearest(f, model, within) {
+      const dt = this.frames[f].t - model.t0, px = polyval(model.cx, dt), pz = polyval(model.cz, dt);
+      let bp = null, bd = within;
+      for (const p of this.frames[f].pts) {
+        if (p.used) continue;
+        const d = Math.hypot(p.x - px, p.z - pz);
+        if (d < bd) { bd = d; bp = p; }
+      }
+      return bp;
+    }
+    _no(why) { this.why = why; return null; }
+    _describe(flight, now) {
+      const n = flight.length, t0 = flight[0].t, side = flight[0].p.x >= 0 ? 1 : -1;
+      const tt = new Float64Array(n), X = new Float64Array(n), Z = new Float64Array(n);
+      let top = -Infinity;
+      for (let i = 0; i < n; i++) { tt[i] = flight[i].t - t0; X[i] = side * flight[i].p.x; Z[i] = flight[i].p.z; top = Math.max(top, Z[i]); }
+      const T = tt[n - 1];
+      const cx = polyfit(tt, X, 2), cz = polyfit(tt, Z, n >= 14 ? 3 : 2);
+      if (!cx || !cz) return this._no("fit failed");
+      const dx = polyder(cx), dz = polyder(cz), ddz = polyder(dz);
+      // top of the arc (it may have passed before the ball was first seen)
+      let ta = NaN;
+      const c3 = dz.length > 2 ? dz[2] : 0;
+      if (Math.abs(c3) < 1e-9) ta = -dz[0] / dz[1];
+      else {
+        const disc = dz[1] * dz[1] - 4 * c3 * dz[0];
+        if (disc >= 0) for (const r of [(-dz[1] - Math.sqrt(disc)) / (2 * c3), (-dz[1] + Math.sqrt(disc)) / (2 * c3)]) {
+          if (r > -0.5 && r < T + 0.3 && polyval(ddz, r) < 0) { ta = r; break; }
+        }
+      }
+      if (!(ta > -0.5 && ta < T + 0.3)) return this._no("no top of arc");
+      const peak = Math.max(top, ta > 0 ? polyval(cz, ta) : -Infinity);
+      if (!(peak > 0.15)) return this._no("stayed below the rim");
+      // back down to rim height
+      let te = NaN;
+      for (let a = Math.max(ta, 0), b = a + 0.004; a < T + 0.5; a = b, b += 0.004) {
+        if (polyval(cz, b) < 0) {
+          let lo = a, hi = b;
+          for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (polyval(cz, mid) < 0) hi = mid; else lo = mid; }
+          te = (lo + hi) / 2; break;
+        }
+      }
+      if (!isFinite(te)) return this._no("did not come down to the rim");
+      if (now < t0 + te) return null;                       // still in the air
+      if (now - t0 - te > 1.0) return this._no("too late to call");
+      if (te - T > 0.3) return this._no("ball lost before the rim");
+      const dts = []; for (let i = 1; i < n; i++) dts.push(tt[i] - tt[i - 1]);
+      dts.sort((a, b) => a - b);
+      const tr = -0.5 * dts[dts.length >> 1];
+      const xRel = polyval(cx, tr), zRel = polyval(cz, tr), xRim = polyval(cx, te);
+      let release = Math.atan2(polyval(dz, tr), -polyval(dx, tr)) * 180 / Math.PI;
+      if (!(xRel > 0.8 && X[n - 1] < X[0] - 0.4)) return this._no("started at the rim (rebound)");
+      const fromHand = zRel < 0.3;                          // otherwise the ball was first seen already high in the air
+      if (fromHand && !(zRel > -2.2 && release > 20 && release < 85)) return this._no("not released like a shot");
+      if (!(Math.abs(xRim) < 1.2)) return this._no("came down away from the rim");
+      if (!fromHand) release = NaN;
+      const entryByTime = Math.atan2(-polyval(dz, te), -polyval(dx, te)) * 180 / Math.PI;
+      // the angle itself comes from the shape of the path, z against x: it needs no timestamps
+      let xm = 0; for (let i = 0; i < n; i++) xm += X[i] / n;
+      const Xc = new Float64Array(n); let xmin = Infinity, itop = 0;
+      for (let i = 0; i < n; i++) { Xc[i] = X[i] - xm; xmin = Math.min(xmin, X[i]); if (Z[i] > Z[itop]) itop = i; }
+      const path = polyfit(Xc, Z, n >= 14 ? 3 : 2);
+      let entry = entryByTime, xCross = xRim, rms = NaN;
+      if (path) {
+        let s = 0; for (let i = 0; i < n; i++) s += (polyval(path, Xc[i]) - Z[i]) ** 2;
+        rms = Math.sqrt(s / n);
+        for (let a = X[itop], b = a - 0.01; a > xmin - 1.2; a = b, b -= 0.01) {
+          if (polyval(path, b - xm) < 0) {
+            let hi = a, lo = b;
+            for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (polyval(path, mid - xm) < 0) lo = mid; else hi = mid; }
+            xCross = (lo + hi) / 2;
+            entry = Math.atan(polyval(polyder(path), xCross - xm)) * 180 / Math.PI;
+            break;
+          }
+        }
+      }
+      if (!(entry > 5 && entry < 89)) return this._no("odd angle");
+      return { t: t0, tRim: t0 + te, entry, entryByTime, release, distance: fromHand ? xRel : NaN, peak, xRim: xCross, n, rms,
+               side, path, xm, xFirst: X[0], fall: -polyval(ddz, Math.max(ta, 0)), points: flight.map(m => [m.p.u, m.p.v]) };
+    }
+  }
+
+  return { RIM_DIAMETER, BALL_DIAMETER, polyfit, polyval, polyder, seeded, rimFromEnds, BlobFinder, ShotFinder };
+})();
+window.ShotCore = ShotCore;
+
+/* ======================================================================
+   Page
+   ====================================================================== */
+(() => {
+  const $ = id => document.getElementById(id);
+  const video = $("video"), overlay = $("overlay"), stage = $("stage"), hint = $("hint");
+  const octx = overlay.getContext("2d");
+  const work = document.createElement("canvas"), wctx = work.getContext("2d", { willReadFrequently: true });
+  const params = new URLSearchParams(location.search);
+  const quiet = params.has("mute");
+
+  const S = {
+    mode: "idle",            // idle, pick, left, right, confirm, run
+    live: false, rim: null, ends: [], zoom: null,
+    blobs: null, finder: null, scale: 1, bandH: 0,
+    calls: [], lastShot: null, lastBlobs: [],
+    voice: true, clock: null, frames: 0, fps: 0, lastT: null, procMs: 0, tilt: null, track: null,
+    workWidth: +params.get("width") || 960, sized: 0,
+  };
+  window.__shot = S;
+
+  /* ---- layout: the overlay sits exactly on the picture ---- */
+  function layout() {
+    const r = stage.getBoundingClientRect(), vw = video.videoWidth || 16, vh = video.videoHeight || 9;
+    const k = Math.min(r.width / vw, r.height / vh), w = vw * k, h = vh * k;
+    overlay.style.left = (r.width - w) / 2 + "px"; overlay.style.top = (r.height - h) / 2 + "px";
+    overlay.style.width = w + "px"; overlay.style.height = h + "px";
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    overlay.width = Math.max(1, Math.round(w * dpr)); overlay.height = Math.max(1, Math.round(h * dpr));
+    draw();
+  }
+  window.addEventListener("resize", layout);
+  video.addEventListener("loadedmetadata", layout);
+
+  function toVideo(e) {                       // a tap, in picture pixels
+    const r = overlay.getBoundingClientRect(), fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+    if (S.zoom && (S.mode === "left" || S.mode === "right" || S.mode === "confirm")) {
+      return [S.zoom.x + fx * S.zoom.w, S.zoom.y + fy * S.zoom.h];
+    }
+    return [fx * video.videoWidth, fy * video.videoHeight];
+  }
+
+  /* ---- marking the rim ---- */
+  function setMode(m) {
+    S.mode = m;
+    hint.textContent = { pick: "Tap the hoop.", left: "Tap the left end of the rim.", right: "Tap the right end of the rim." }[m] || "";
+    if (m === "confirm") {
+      hint.textContent = "Is the line on the rim, end to end?";
+      const yes = document.createElement("button"), no = document.createElement("button");
+      yes.textContent = "Use it"; no.textContent = "Redo";
+      yes.onclick = e => { e.stopPropagation(); useRim(); };
+      no.onclick = e => { e.stopPropagation(); S.ends = []; setMode("pick"); };
+      hint.append(yes, no);
+    }
+    draw();
+  }
+  overlay.addEventListener("pointerdown", e => {
+    if (!video.videoWidth) return;
+    const [x, y] = toVideo(e);
+    if (S.mode === "pick") {
+      const vw = video.videoWidth, vh = video.videoHeight, w = vw / 8, h = vh / 8;
+      S.zoom = { x: Math.min(Math.max(x - w / 2, 0), vw - w), y: Math.min(Math.max(y - h / 2, 0), vh - h), w, h };
+      S.ends = []; setMode("left");
+    } else if (S.mode === "left") { S.ends = [[x, y]]; setMode("right"); }
+    else if (S.mode === "right") { S.ends.push([x, y]); setMode("confirm"); }
+  });
+  function useRim() {
+    const [a, b] = S.ends[0][0] <= S.ends[1][0] ? S.ends : [S.ends[1], S.ends[0]];
+    setRim(a[0], a[1], b[0], b[1]);
+    try { localStorage.setItem("shotCallerRim", JSON.stringify([a[0], a[1], b[0], b[1], video.videoWidth, video.videoHeight])); } catch (err) {}
+  }
+  function setRim(x1, y1, x2, y2) {
+    const rim = ShotCore.rimFromEnds(x1, y1, x2, y2), vw = video.videoWidth, vh = video.videoHeight;
+    S.rim = rim; S.ends = [[x1, y1], [x2, y2]]; S.zoom = null;
+    S.scale = Math.min(1, S.workWidth / vw);
+    S.bandH = Math.min(vh, Math.ceil(rim.y + 2.0 * rim.ppm));          // nothing lower than two metres under the rim is looked at
+    work.width = Math.round(vw * S.scale); work.height = Math.max(8, Math.round(S.bandH * S.scale));
+    const d = ShotCore.BALL_DIAMETER * rim.ppm * S.scale, a0 = Math.PI / 4 * d * d;
+    S.blobs = new ShotCore.BlobFinder(work.width, work.height, Math.max(6, 0.12 * a0), 8 * a0);
+    S.finder = new ShotCore.ShotFinder(rim, params.has("seed") ? { rand: ShotCore.seeded(+params.get("seed")) } : {});
+    S.lastShot = null; S.procMs = 0; S.sized = S.frames;
+    setMode("run");
+    const notes = [];
+    if (d < 7) notes.push("The hoop is small in the picture; move the phone closer if shots are missed.");
+    if (rim.y < 1.5 * rim.ppm) notes.push("Little sky above the hoop; high arcs may leave the picture.");
+    hint.textContent = notes.join(" ");
+    if (notes.length) setTimeout(() => { if (S.mode === "run") hint.textContent = ""; }, 8000);
+  }
+  $("btnRim").onclick = () => { if (video.videoWidth) { S.zoom = null; S.ends = []; setMode("pick"); } };
+
+  /* ---- drawing ---- */
+  function draw() {
+    const cw = overlay.width, ch = overlay.height, vw = video.videoWidth;
+    octx.setTransform(1, 0, 0, 1, 0, 0);
+    octx.clearRect(0, 0, cw, ch);
+    if (!vw) return;
+    const zoomed = S.zoom && (S.mode === "left" || S.mode === "right" || S.mode === "confirm");
+    let k = cw / vw, ox = 0, oy = 0;
+    if (zoomed) {
+      octx.drawImage(video, S.zoom.x, S.zoom.y, S.zoom.w, S.zoom.h, 0, 0, cw, ch);
+      k = cw / S.zoom.w; ox = S.zoom.x; oy = S.zoom.y;
+    }
+    const X = x => (x - ox) * k, Y = y => (y - oy) * k, px = Math.max(1, cw / 640);
+    octx.lineWidth = 2 * px; octx.strokeStyle = "#ffd23f"; octx.fillStyle = "#ffd23f";
+    for (const [x, y] of S.ends) { octx.beginPath(); octx.arc(X(x), Y(y), 4 * px, 0, 7); octx.fill(); }
+    if (S.ends.length === 2) { octx.beginPath(); octx.moveTo(X(S.ends[0][0]), Y(S.ends[0][1])); octx.lineTo(X(S.ends[1][0]), Y(S.ends[1][1])); octx.stroke(); }
+    if (S.mode !== "run" || !S.rim) return;
+    octx.strokeStyle = "rgba(255,255,255,.85)"; octx.lineWidth = 1.5 * px;
+    for (const b of S.lastBlobs) { octx.beginPath(); octx.arc(X(b.x), Y(b.y), Math.max(3 * px, Math.sqrt(b.area / Math.PI) * k), 0, 7); octx.stroke(); }
+    const s = S.lastShot;
+    if (s) {
+      octx.fillStyle = "#3d8ff0";
+      for (const [u, v] of s.points) { octx.beginPath(); octx.arc(X(u), Y(v), 2.5 * px, 0, 7); octx.fill(); }
+      octx.strokeStyle = "#3d8ff0"; octx.lineWidth = 2 * px; octx.beginPath();
+      for (let i = 0; i <= 60; i++) {
+        const x = s.xFirst + (s.xRim - s.xFirst) * i / 60, z = ShotCore.polyval(s.path, x - s.xm);
+        const u = S.rim.x + s.side * x * S.rim.ppm, v = S.rim.y - z * S.rim.ppm;
+        if (i) octx.lineTo(X(u), Y(v)); else octx.moveTo(X(u), Y(v));
+      }
+      octx.stroke();
+    }
+  }
+
+  /* ---- voice ---- */
+  function say(text) {
+    if (!S.voice || !("speechSynthesis" in window)) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "en-US"; u.rate = 1.05; u.volume = quiet ? 0 : 1;
+    u.onstart = () => { S.spoken = (S.spoken || 0) + 1; };
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  }
+  $("btnVoice").onclick = () => {
+    S.voice = !S.voice;
+    $("btnVoice").textContent = S.voice ? "Voice on" : "Voice off"; $("btnVoice").setAttribute("aria-pressed", S.voice);
+    if (S.voice) say("Voice on");
+  };
+
+  /* ---- one shot found ---- */
+  function announce(shot) {
+    shot.clock = new Date();
+    S.calls.push(shot); S.lastShot = shot;
+    const deg = Math.round(shot.entry);
+    say(String(deg));
+    $("angle").textContent = deg;
+    $("detail").textContent = isFinite(shot.release) ? `release ${Math.round(shot.release)}° · from ${shot.distance.toFixed(1)} m` : "release not seen";
+    const list = $("history"); const li = document.createElement("li"); li.textContent = deg; list.prepend(li);
+    while (list.children.length > 8) list.lastChild.remove();
+    const all = S.calls.map(c => c.entry), mean = all.reduce((a, b) => a + b, 0) / all.length;
+    const sd = Math.sqrt(all.reduce((a, b) => a + (b - mean) ** 2, 0) / all.length);
+    $("summary").textContent = `${all.length} shot${all.length > 1 ? "s" : ""} · average ${mean.toFixed(1)}°` + (all.length > 2 ? ` ± ${sd.toFixed(1)}°` : "");
+  }
+  $("btnSave").onclick = () => {
+    const rows = ["time,entry_angle_deg,release_angle_deg,distance_m,peak_above_rim_m,points,fit_mm"];
+    for (const c of S.calls) rows.push([c.clock.toTimeString().slice(0, 8), c.entry.toFixed(1), isFinite(c.release) ? c.release.toFixed(1) : "", isFinite(c.distance) ? c.distance.toFixed(2) : "", c.peak.toFixed(2), c.n, (1000 * c.rms).toFixed(0)].join(","));
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([rows.join("\n") + "\n"], { type: "text/csv" }));
+    a.download = "shots_" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-") + ".csv";
+    a.click();
+  };
+
+  /* ---- every frame ---- */
+  function onFrame(now, meta) {
+    if (S.mode === "run" && S.blobs) {
+      let t;
+      if (S.live && meta && meta.captureTime !== undefined && S.clock !== "media") { S.clock = "capture"; t = meta.captureTime / 1000; }
+      else if (meta && meta.mediaTime !== undefined) { S.clock = "media"; t = meta.mediaTime; }
+      else { S.clock = "page"; t = S.live ? now / 1000 : video.currentTime; }
+      if (t !== S.lastT) {
+        const started = performance.now();
+        wctx.drawImage(video, 0, 0, video.videoWidth, S.bandH, 0, 0, work.width, work.height);
+        const found = S.blobs.process(wctx.getImageData(0, 0, work.width, work.height).data, t), k = 1 / S.scale;
+        const blobs = found.map(b => ({ x: b.x * k, y: b.y * k, area: b.area * k * k, w: b.w * k, h: b.h * k }));
+        const shot = S.finder.push(t, blobs);
+        S.lastBlobs = blobs.filter(b => S.finder.ballLike(b));
+        if (shot) announce(shot);
+        S.procMs += 0.05 * (performance.now() - started - S.procMs);
+        if (S.lastT !== null && t > S.lastT && t - S.lastT < 0.5) S.fps += 0.05 * (1 / (t - S.lastT) - S.fps);
+        S.lastT = t; S.frames++;
+        // too slow to keep up with 30 frames a second: look at a smaller picture
+        if (!params.has("width") && S.workWidth > 640 && S.frames - S.sized === 90 && S.procMs > 24) {
+          S.workWidth = 640; setRim(S.ends[0][0], S.ends[0][1], S.ends[1][0], S.ends[1][1]);
+        }
+      }
+    }
+    draw();
+    if (S.frames % 15 === 0) status();
+    schedule();
+  }
+  function schedule() {
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onFrame);
+    else requestAnimationFrame(t => onFrame(t, null));
+  }
+  function status() {
+    const lines = [];
+    if (S.mode === "run") {
+      lines.push(`${S.fps.toFixed(0)} frames/s · ${S.procMs.toFixed(0)} ms each · ${video.videoWidth}×${video.videoHeight} read at ${work.width} wide`);
+      if (S.blobs && S.blobs.count <= 20) lines.push("learning the background…");
+      if (S.finder && S.finder.why) lines.push("last flight not called: " + S.finder.why);
+    }
+    if (S.tilt) lines.push(`tilt ${S.tilt.roll.toFixed(1)}° · pitch ${S.tilt.pitch.toFixed(1)}° (aim for 0)`);
+    $("status").textContent = lines.join("\n");
+  }
+
+  /* ---- is the phone level? ---- */
+  window.addEventListener("devicemotion", e => {
+    const g = e.accelerationIncludingGravity;
+    if (!g || g.x === null) return;
+    const sideways = Math.abs(g.x) >= Math.abs(g.y);          // phone lying on its long edge
+    const down = sideways ? Math.abs(g.x) : Math.abs(g.y), across = sideways ? g.y : g.x;
+    const roll = Math.atan2(across, down) * 180 / Math.PI, pitch = Math.atan2(g.z, down) * 180 / Math.PI;
+    if (!S.tilt) S.tilt = { roll, pitch };
+    S.tilt.roll += 0.05 * (roll - S.tilt.roll); S.tilt.pitch += 0.05 * (pitch - S.tilt.pitch);
+  });
+
+  /* ---- sources ---- */
+  async function keepAwake() {
+    try { if (navigator.wakeLock) await navigator.wakeLock.request("screen"); } catch (err) {}
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && S.live) keepAwake(); });
+
+  function begin() {
+    $("start").style.display = "none";
+    layout(); schedule();
+    const rim = params.get("rim");
+    if (rim) { const r = rim.split(",").map(Number); setRim(r[0], r[1], r[2], r[3]); return; }
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("shotCallerRim")); } catch (err) {}
+    if (S.live && saved && saved[4] === video.videoWidth && saved[5] === video.videoHeight) {
+      // offer the marks from last time; they only still hold if the phone has not moved
+      S.ends = [[saved[0], saved[1]], [saved[2], saved[3]]];
+      const cx = (saved[0] + saved[2]) / 2, cy = (saved[1] + saved[3]) / 2, w = video.videoWidth / 8, h = video.videoHeight / 8;
+      S.zoom = { x: Math.min(Math.max(cx - w / 2, 0), video.videoWidth - w), y: Math.min(Math.max(cy - h / 2, 0), video.videoHeight - h), w, h };
+      setMode("confirm");
+    } else setMode("pick");
+  }
+
+  $("btnCamera").onclick = async () => {
+    $("startError").textContent = "";
+    say("Ready");                                   // also unlocks the voice on phones
+    const small = params.get("res") === "720";      // a smaller picture, for a phone that cannot keep up
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: { ideal: "environment" }, width: { ideal: small ? 1280 : 1920 }, height: { ideal: small ? 720 : 1080 }, frameRate: { ideal: 60 } } });
+      S.live = true; S.track = stream.getVideoTracks()[0];
+      video.srcObject = stream;
+      await video.play();
+      keepAwake();
+      const caps = S.track.getCapabilities ? S.track.getCapabilities() : {};
+      if (caps.exposureTime && caps.exposureMode && caps.exposureMode.includes("manual")) $("btnShutter").hidden = false;
+      begin();
+    } catch (err) {
+      $("startError").textContent = location.protocol === "http:" && location.hostname !== "localhost"
+        ? "The camera only opens on a secure (https) page."
+        : "Could not open the camera: " + (err && err.message ? err.message : err);
+    }
+  };
+  $("btnShutter").onclick = async () => {
+    const on = $("btnShutter").getAttribute("aria-pressed") !== "true", caps = S.track.getCapabilities();
+    try {
+      if (on) {                                     // 1/500 s, in the camera's units of 0.1 ms
+        const want = Math.min(Math.max(20, caps.exposureTime.min), caps.exposureTime.max);
+        await S.track.applyConstraints({ advanced: [{ exposureMode: "manual", exposureTime: want }] });
+      } else await S.track.applyConstraints({ advanced: [{ exposureMode: "continuous" }] });
+      $("btnShutter").setAttribute("aria-pressed", on);
+    } catch (err) { hint.textContent = "This camera would not change its shutter."; }
+  };
+  async function openRecording(url) {
+    S.live = false;
+    video.srcObject = null; video.src = url; video.muted = true;
+    await new Promise((ok, bad) => { video.onloadedmetadata = ok; video.onerror = () => bad(new Error("this browser cannot play that file")); });
+    if (params.has("t")) video.currentTime = +params.get("t");
+    if (params.has("rate")) video.playbackRate = +params.get("rate");
+    video.onended = () => { S.ended = true; };
+    await video.play();
+    begin();
+  }
+  $("file").onchange = e => {
+    const f = e.target.files[0];
+    if (f) { say("Ready"); openRecording(URL.createObjectURL(f)).catch(err => { $("startError").textContent = "Could not open the recording: " + err.message; }); }
+  };
+  if (params.has("video")) openRecording(params.get("video")).catch(err => { $("startError").textContent = "Could not open the recording: " + err.message; });
+})();
+</script>
+</body>
+</html>
