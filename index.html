@@ -1189,6 +1189,13 @@ window.ShotCore = ShotCore;
 
   $("btnCamera").onclick = async () => {
     $("startError").textContent = "";
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      // a browser gives the camera only to a page loaded over https, never to a saved file
+      $("startError").innerHTML = 'The camera does not open from a saved file. Open the page at its web address instead: ' +
+        '<a href="https://asafkor-max.github.io/shot-arc-caller/" style="color:inherit">asafkor-max.github.io/shot-arc-caller</a>. ' +
+        'Recordings still open from here.';
+      return;
+    }
     say("Ready");                                   // also unlocks the voice on phones
     const small = params.get("res") === "720";      // a smaller picture, for a phone that cannot keep up
     try {
