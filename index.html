@@ -899,6 +899,9 @@ window.ShotCore = ShotCore;
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "en-US"; u.rate = 1.05; u.volume = quiet ? 0 : 1;
     u.onstart = () => { S.spoken = (S.spoken || 0) + 1; };
+    // this cuts off whatever is being said; a frame-rate warning cut off like that is said again shortly
+    const w = S.watch;
+    if (w && w.low && performance.now() - w.saidAt < 2500) w.next = w.due = performance.now() + 3000;
     speechSynthesis.cancel(); speechSynthesis.speak(u);
   }
   $("btnVoice").onclick = () => {
@@ -1152,6 +1155,29 @@ window.ShotCore = ShotCore;
     if (S.tilt) lines.push(`tilt ${S.tilt.roll.toFixed(1)}° · pitch ${S.tilt.pitch.toFixed(1)}° (aim for 0)`);
     $("status").textContent = lines.join("\n");
   }
+
+  /* ---- too few frames: say so, the screen is too far away to read ---- */
+  const W = { limit: 20, marks: [], under: 0, low: false, text: "", next: 0, due: 0, saidAt: -1e9, rate: 0, test: false };
+  S.watch = W;
+  setInterval(() => {
+    const now = performance.now();
+    if (!(S.live || W.test) || document.hidden || video.paused || (S.mode !== "run" && S.mode !== "find")) { W.marks = []; W.under = 0; return; }
+    W.marks.push([now, S.frames]);
+    if (W.marks.length > 6) W.marks.shift();        // the frames of the last 5 seconds, by the clock on the wall
+    if (W.marks.length < 6) return;
+    W.rate = (S.frames - W.marks[0][1]) * 1000 / (now - W.marks[0][0]);
+    W.under = W.rate < W.limit ? W.under + 1 : 0;
+    if (!W.low && W.under >= 3) { W.low = true; W.text = "Low frame rate"; W.next = W.due = now; }
+    else if (W.low && W.rate >= W.limit + 2) { W.low = false; W.text = "Frame rate OK"; W.next = W.due = now; }
+    if (!W.text || now < W.next) return;
+    // never over an angle, nor while a ball is in the air; but not put off for ever
+    const busy = (window.speechSynthesis && speechSynthesis.speaking) ||
+      (S.mode === "run" && S.finder && S.lastT !== null && S.lastT - S.finder.airT < 1.5);
+    if (busy && now - W.due < 10000) return;
+    W.saidAt = -1e9; say(W.text);
+    if (!W.low) { W.text = ""; return; }
+    W.saidAt = now; W.next = W.due = now + 60000;   // while it stays low, a reminder every minute
+  }, 1000);
 
   /* ---- is the phone level? ---- */
   window.addEventListener("devicemotion", e => {
